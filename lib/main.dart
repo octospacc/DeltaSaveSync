@@ -2,6 +2,7 @@ import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 
+import 'package:crypto/crypto.dart';
 import 'package:file_picker/file_picker.dart';
 import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
@@ -13,6 +14,7 @@ import 'delta_sync.dart';
 import 'dropbox_client.dart';
 import 'store.dart';
 import 'sync_engine.dart';
+import 'saf_holder.dart';
 
 void main() => runApp(const SaveSyncApp());
 
@@ -84,121 +86,246 @@ class _HomePageState extends State<HomePage> {
   Store _store(String uri, Set<String> extensions) {
     if (kIsWeb) throw UnsupportedError('Web is not supported');
     if (Platform.isAndroid) {
-      return SafStore(uri, extensions: extensions);
+      return SafStore(uri, saf: globalSaf, extensions: extensions);
     }
     return IoStore(Directory(uri), extensions: extensions);
   }
 
   Future<void> _handleSafError(Object e) async {
+    final romOk = _romUri == null || await _grantIsUsable(_romUri!);
+    final saveOk = _saveUri == null || await _grantIsUsable(_saveUri!);
+
+    if (romOk && saveOk) {
+      // Both grants are still valid: this was a transient failure.
+      _status.value = 'Sync failed (transient). Try again.';
+      _error(
+        'Sync failed but the folder access is still valid. '
+        'Try again. If it keeps failing, reselect the folders.\n\nDetails: $e',
+      );
+      return;
+    }
+
     setState(() {
-      _romUri = null;
-      _saveUri = null;
+      if (!romOk) _romUri = null;
+      if (!saveOk) _saveUri = null;
     });
     final prefs = await SharedPreferences.getInstance();
-    await prefs.remove('folder.$_platform.roms');
-    await prefs.remove('folder.$_platform.saves');
+    if (!romOk) await prefs.remove('folder.$_platform.roms');
+    if (!saveOk) await prefs.remove('folder.$_platform.saves');
     _status.value =
         'Folder access was revoked. Please choose the folders again.';
     _error(
-      'Android has revoked access to the selected folder(s). '
-      'Please reselect them.\n\nDetails: $e',
+      'Android revoked access to one or more folders. Reselect them.\n\n'
+      'Details: $e',
     );
   }
 
-  Future<void> _sync({Set<String>? onlyGameIds}) async {
-    if (_token.text.trim().isEmpty)
-      return _error('Paste a Dropbox access token first.');
-    if (_romUri == null || _saveUri == null)
-      return _error('Choose both folders.');
-
-    setState(() => _busy = true);
-    _status.value = 'Syncing Delta records and attachments…';
+  /// Returns true if the SAF grant for [uri] still works. Walks one level
+  /// with a short timeout: cheap, and a walk that completes (even for an
+  /// empty folder) proves the grant is intact.
+  Future<bool> _grantIsUsable(String uri) async {
     try {
-      final prefs = await SharedPreferences.getInstance();
-      await prefs.setString('dropbox.token', _token.text.trim());
-      final client = DropboxClient(_token.text.trim());
-      final romStore = _store(_romUri!, {'.nds'});
-      final saveExt = _platform == 'DraStic' ? {'.dsv', '.sav'} : {'.sav'};
-      final saveStore = _store(_saveUri!, saveExt);
-      final stateKey =
-          'sync.native.$_platform.${base64Url.encode(utf8.encode('${_token.text}\x00$_romUri\x00$_saveUri'))}';
-      final raw = prefs.getString(stateKey);
-      final state = <String, SyncState>{};
-      if (raw != null) {
-        final decoded = jsonDecode(raw) as Map<String, dynamic>;
-        for (final e in decoded.entries) {
-          state[e.key] =
-              SyncState.fromJson(Map<String, dynamic>.from(e.value as Map));
-        }
-      }
-
-      final syncer = DeltaSyncer(
-        client: client,
-        roms: romStore,
-        saves: saveStore,
-        direction: onlyGameIds != null ? Direction.download : _direction,
-        state: state,
-        onlyGameIds: onlyGameIds,
-        saveExtension: _platform == 'DraStic' ? '.dsv' : '.sav',
-      );
-      final result = await syncer.sync();
-      await prefs.setString(
-          stateKey, jsonEncode(state.map((k, v) => MapEntry(k, v.toJson()))));
-      _status.value =
-          'Done: ${result.copied} copied, ${result.skipped} unchanged, '
-          '${result.conflicts} conflicts preserved, '
-          '${result.unmatchedROMs} ROMs and ${result.unmatchedSaves} saves unmatched.';
-    } on SafException catch (e) {
-      await _handleSafError(e);
-    } on StateError catch (e) {
-      // Some SAF implementations throw StateError('SAF file not found: …')
-      // when the grant is gone and the tree walk yields nothing.
-      if (e.toString().contains('SAF file not found')) {
-        await _handleSafError(e);
-      } else {
-        _error(e.toString());
-      }
-    } catch (e) {
-      _status.value = 'Sync stopped. No files were deleted.';
-      _error(e.toString());
-    } finally {
-      if (mounted) setState(() => _busy = false);
+      await _saf.walk(uri).take(1).toList().timeout(
+            const Duration(seconds: 5),
+            onTimeout: () => throw TimeoutException('walk timed out'),
+          );
+      return true; // empty folder is still valid access
+    } catch (_) {
+      return false;
     }
   }
 
-  Future<void> _browse() async {
-    if (_token.text.trim().isEmpty)
-      return _error('Paste a Dropbox access token first.');
-    setState(() => _busy = true);
-    try {
-      final client = DropboxClient(_token.text.trim());
-      final games = await DeltaSyncer(
-        client: client,
-        roms: _store(_romUri!, {'.nds'}),
-        saves: _store(_saveUri!, {'.sav', '.dsv'}),
-        direction: Direction.download,
-        state: {},
-        saveExtension: _platform == 'DraStic' ? '.dsv' : '.sav',
-      ).listRemoteGames();
-      if (games.isEmpty) {
-        _status.value = 'No downloadable Nintendo DS games found in Dropbox.';
-        return;
+Future<void> _sync({
+  Set<String>? onlyGameIds,
+  Set<String>? exportSha1s,
+}) async {
+  if (_token.text.trim().isEmpty) {
+    _error('Paste a Dropbox access token first.');
+    return;
+  }
+  if (_romUri == null || _saveUri == null) {
+    _error('Choose both a ROM folder and a battery save folder.');
+    return;
+  }
+
+  final Direction dir;
+  if (exportSha1s != null) {
+    dir = Direction.upload;
+  } else if (onlyGameIds != null) {
+    dir = Direction.download;
+  } else {
+    dir = _direction;
+  }
+
+  setState(() => _busy = true);
+  _status.value = exportSha1s != null
+      ? 'Exporting games to Dropbox…'
+      : onlyGameIds != null
+          ? 'Importing games from Dropbox…'
+          : 'Syncing Delta records and attachments…';
+
+  try {
+    final prefs = await SharedPreferences.getInstance();
+    final token = _token.text.trim();
+    await prefs.setString('dropbox.token', token);
+
+    final client = DropboxClient(token);
+    final romStore = _store(_romUri!, {'.nds'});
+    final saveExts = _platform == 'DraStic' ? {'.dsv', '.sav'} : {'.sav'};
+    final saveStore = _store(_saveUri!, saveExts);
+
+    // Key state per (token, romUri, saveUri), hashed so prefs keys stay small.
+    final identity = '$token\x00$_romUri\x00$_saveUri';
+    final stateKey =
+        'sync.native.$_platform.${sha256.convert(utf8.encode(identity))}';
+
+    final state = <String, SyncState>{};
+    final raw = prefs.getString(stateKey);
+    if (raw != null) {
+      final decoded = jsonDecode(raw) as Map<String, dynamic>;
+      for (final e in decoded.entries) {
+        state[e.key] = SyncState.fromJson(
+            Map<String, dynamic>.from(e.value as Map));
       }
-      final selected = <String>{};
-      await showDialog<void>(
-        context: context,
-        builder: (ctx) => StatefulBuilder(
-          builder: (ctx, setDialog) => AlertDialog(
-            title: const Text('Choose Dropbox games'),
-            content: SizedBox(
-              width: 400,
-              height: 420,
-              child: ListView(
-                children: [
-                  for (final g in games)
-                    CheckboxListTile(
+    }
+
+    final syncer = DeltaSyncer(
+      client: client,
+      roms: romStore,
+      saves: saveStore,
+      direction: dir,
+      state: state,
+      onlyGameIds: onlyGameIds,
+      exportSha1s: exportSha1s,
+      saveExtension: _platform == 'DraStic' ? '.dsv' : '.sav',
+    );
+
+    // One automatic retry absorbs transient SAF / provider hiccups.
+    DeltaResult? result;
+    Object? lastError;
+    for (var attempt = 0; attempt < 2; attempt++) {
+      try {
+        result = await syncer.sync();
+        lastError = null;
+        break;
+      } on Exception catch (e) {
+        lastError = e;
+        final retryable = e is SafException || e is StateError;
+        if (attempt == 0 && retryable) {
+          _status.value = 'Retrying after a transient error…';
+          await Future<void>.delayed(const Duration(milliseconds: 500));
+        } else {
+          rethrow;
+        }
+      }
+    }
+    if (result == null) {
+      throw lastError ?? StateError('sync returned no result');
+    }
+
+    await prefs.setString(
+        stateKey, jsonEncode(state.map((k, v) => MapEntry(k, v.toJson()))));
+
+    _status.value =
+        'Done: ${result.copied} copied, ${result.skipped} unchanged, '
+        '${result.conflicts} conflicts preserved, '
+        '${result.unmatchedROMs} ROMs and ${result.unmatchedSaves} saves unmatched.';
+  } on SafException catch (e) {
+    await _handleSafError(e);
+  } catch (e) {
+    _status.value = 'Sync stopped. No files were deleted.';
+    _error(e.toString());
+  } finally {
+    if (mounted) setState(() => _busy = false);
+  }
+}
+
+Future<void> _browse() async {
+  if (_token.text.trim().isEmpty) {
+    _error('Paste a Dropbox access token first.');
+    return;
+  }
+  if (_romUri == null || _saveUri == null) {
+    _error('Choose both a ROM folder and a battery save folder.');
+    return;
+  }
+
+  setState(() => _busy = true);
+  _status.value = 'Loading Nintendo DS games from Dropbox…';
+
+  Set<String>? pendingSelection;
+
+  try {
+    final client = DropboxClient(_token.text.trim());
+    final romStore = _store(_romUri!, {'.nds'});
+    final saveExts = _platform == 'DraStic' ? {'.dsv', '.sav'} : {'.sav'};
+    final saveStore = _store(_saveUri!, saveExts);
+
+    final syncer = DeltaSyncer(
+      client: client,
+      roms: romStore,
+      saves: saveStore,
+      direction: Direction.download,
+      state: {},
+      saveExtension: _platform == 'DraStic' ? '.dsv' : '.sav',
+    );
+
+    GameBrowserInfo? info;
+    Object? lastError;
+    for (var attempt = 0; attempt < 2; attempt++) {
+      try {
+        info = await syncer.browse();
+        lastError = null;
+        break;
+      } on Exception catch (e) {
+        lastError = e;
+        final retryable = e is SafException || e is StateError;
+        if (attempt == 0 && retryable) {
+          _status.value = 'Retrying after a transient error…';
+          await Future<void>.delayed(const Duration(milliseconds: 500));
+        } else {
+          rethrow;
+        }
+      }
+    }
+    if (info == null) {
+      throw lastError ?? StateError('listing returned no result');
+    }
+
+    if (info.remoteGames.isEmpty) {
+      _status.value = 'No downloadable Nintendo DS games found in Dropbox.';
+      return;
+    }
+
+    final selected = <String>{};
+    _status.value = 'Choose games to import.';
+
+    if (!mounted) return;
+    await showDialog<void>(
+      context: context,
+      builder: (ctx) => StatefulBuilder(
+        builder: (ctx, setDialog) => AlertDialog(
+          title: const Text('Import games from Dropbox'),
+          content: SizedBox(
+            width: 480,
+            height: 480,
+            child: ListView(
+              children: [
+                for (final g in info!.remoteGames)
+                  Builder(builder: (_) {
+                    final imported =
+                        info!.localSha1s.contains(g.id.toLowerCase());
+                    return CheckboxListTile(
+                      secondary: imported
+                          ? const Icon(Icons.check_circle,
+                              color: Colors.green)
+                          : null,
                       title: Text(g.name),
-                      subtitle: Text(g.filename),
+                      subtitle: Text(
+                        imported
+                            ? '${g.filename}  ·  already imported'
+                            : g.filename,
+                      ),
                       value: selected.contains(g.id),
                       onChanged: (v) => setDialog(() {
                         if (v == true) {
@@ -207,22 +334,113 @@ class _HomePageState extends State<HomePage> {
                           selected.remove(g.id);
                         }
                       }),
-                    ),
+                    );
+                  }),
+              ],
+            ),
+          ),
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.pop(ctx),
+              child: const Text('Cancel'),
+            ),
+            FilledButton(
+              onPressed: selected.isEmpty
+                  ? null
+                  : () {
+                      pendingSelection = Set<String>.from(selected);
+                      Navigator.pop(ctx);
+                    },
+              child: const Text('Import selected'),
+            ),
+          ],
+        ),
+      ),
+    );
+
+    // Run the sync outside the dialog, awaited, so _busy is managed by
+    // exactly one function at a time.
+    if (pendingSelection != null && pendingSelection!.isNotEmpty) {
+      await _sync(onlyGameIds: pendingSelection);
+    }
+  } on SafException catch (e) {
+    await _handleSafError(e);
+  } catch (e) {
+    _status.value = 'Could not list Dropbox games.';
+    _error(e.toString());
+  } finally {
+    if (mounted) setState(() => _busy = false);
+  }
+}
+
+  Future<void> _exportGames() async {
+    if (_token.text.trim().isEmpty)
+      return _error('Paste a Dropbox access token first.');
+    if (_romUri == null || _saveUri == null)
+      return _error('Choose both folders.');
+    setState(() => _busy = true);
+    try {
+      final syncer = DeltaSyncer(
+        client: DropboxClient(_token.text.trim()),
+        roms: _store(_romUri!, {'.nds'}),
+        saves: _store(_saveUri!, {'.sav', '.dsv'}),
+        direction: Direction.upload,
+        state: {},
+        saveExtension: _platform == 'DraStic' ? '.dsv' : '.sav',
+      );
+      final info = await syncer.browse();
+      if (info.localGames.isEmpty) {
+        _status.value = 'No local Nintendo DS ROMs found.';
+        return;
+      }
+      final selected = <String>{};
+      await showDialog<void>(
+        context: context,
+        builder: (ctx) => StatefulBuilder(
+          builder: (ctx, setDialog) => AlertDialog(
+            title: const Text('Export local games to Dropbox'),
+            content: SizedBox(
+              width: 480,
+              height: 480,
+              child: ListView(
+                children: [
+                  for (final g in info.localGames)
+                    Builder(builder: (_) {
+                      final present = info.remoteSha1s.contains(g.sha1);
+                      return CheckboxListTile(
+                        secondary: present
+                            ? const Icon(Icons.cloud_done, color: Colors.green)
+                            : null,
+                        title: Text(g.name),
+                        subtitle: Text(present
+                            ? '${g.filename}  ·  already in Dropbox'
+                            : g.filename),
+                        value: selected.contains(g.sha1),
+                        onChanged: (v) => setDialog(() {
+                          if (v == true) {
+                            selected.add(g.sha1);
+                          } else {
+                            selected.remove(g.sha1);
+                          }
+                        }),
+                      );
+                    }),
                 ],
               ),
             ),
             actions: [
               TextButton(
-                  onPressed: () => Navigator.pop(ctx),
-                  child: const Text('Cancel')),
+                onPressed: () => Navigator.pop(ctx),
+                child: const Text('Cancel'),
+              ),
               FilledButton(
                 onPressed: selected.isEmpty
                     ? null
                     : () {
                         Navigator.pop(ctx);
-                        _sync(onlyGameIds: selected);
+                        _sync(exportSha1s: selected);
                       },
-                child: const Text('Import selected'),
+                child: const Text('Export selected'),
               ),
             ],
           ),
@@ -338,6 +556,11 @@ class _HomePageState extends State<HomePage> {
           OutlinedButton(
             onPressed: _busy ? null : _browse,
             child: const Text('Import games from Dropbox'),
+          ),
+          const SizedBox(height: 8),
+          OutlinedButton(
+            onPressed: _busy ? null : _exportGames,
+            child: const Text('Export games to Dropbox'),
           ),
           const SizedBox(height: 16),
           ValueListenableBuilder(

@@ -1,5 +1,7 @@
 import 'dart:async';
-import 'package:path/path.dart' as p;
+
+import 'package:flutter/foundation.dart';
+
 import 'store.dart';
 
 enum Direction { bidirectional, upload, download }
@@ -7,6 +9,7 @@ enum Direction { bidirectional, upload, download }
 class SyncState {
   final String localHash;
   final String remoteHash;
+
   SyncState(this.localHash, this.remoteHash);
 
   Map<String, dynamic> toJson() =>
@@ -67,7 +70,11 @@ class SyncEngine {
       return;
     }
     if (r != null) {
-      await _preserve(remote, name, r);
+      if (!await _preserve(remote, name, r)) {
+        // Can't back up the remote before overwriting it — don't touch it.
+        out.skipped++;
+        return;
+      }
       out.conflicts++;
     }
     await _copy(local, remote, l, name);
@@ -82,7 +89,10 @@ class SyncEngine {
       return;
     }
     if (l != null) {
-      await _preserve(local, name, l);
+      if (!await _preserve(local, name, l)) {
+        out.skipped++;
+        return;
+      }
       out.conflicts++;
     }
     await _copy(remote, local, r, name);
@@ -119,20 +129,31 @@ class SyncEngine {
     final localChanged = baseline != null && l.hash != baseline.localHash;
     final remoteChanged = baseline != null && r.hash != baseline.remoteHash;
     if (localChanged && !remoteChanged) {
-      await _preserve(remote, name, r);
+      if (!await _preserve(remote, name, r)) {
+        out.skipped++;
+        return;
+      }
       await _copy(local, remote, l, name);
       state[name] = SyncState(l.hash, l.hash);
       out.copied++;
     } else if (remoteChanged && !localChanged) {
-      await _preserve(local, name, l);
+      if (!await _preserve(local, name, l)) {
+        out.skipped++;
+        return;
+      }
       await _copy(remote, local, r, name);
       state[name] = SyncState(r.hash, r.hash);
       out.copied++;
     } else {
-      // Unresolved conflict: preserve both, DO NOT update state.
-      await _preserve(local, name, l);
-      await _preserve(remote, name, r);
-      out.conflicts++;
+      // Both changed — preserve both sides; only mark conflict if at least
+      // one preservation succeeded, so the user has something to resolve.
+      final okLocal = await _preserve(local, name, l);
+      final okRemote = await _preserve(remote, name, r);
+      if (okLocal || okRemote) {
+        out.conflicts++;
+      } else {
+        out.skipped++;
+      }
     }
   }
 
@@ -155,17 +176,28 @@ class SyncEngine {
     await to.write(dest, stream, entry.size, entry.modTime ?? DateTime.now());
   }
 
-  Future<void> _preserve(
+  Future<bool> _preserve(
       Store destination, String original, Entry entry) async {
-    final conflict = _conflictName(original, entry.hash);
-    await _copy(destination, destination, entry, conflict);
+    final conflict = destination.conflictPath(original, entry.hash);
+    // If a prior sync already wrote this exact content, don't rewrite it.
+    if (await _exists(destination, conflict)) return true;
+    try {
+      await _copy(destination, destination, entry, conflict);
+      return true;
+    } catch (e) {
+      debugPrint('Could not preserve conflict copy $conflict: $e');
+      return false;
+    }
   }
 
-  static String _conflictName(String name, String hash) {
-    final ext = p.extension(name);
-    final base = name.substring(0, name.length - ext.length);
-    final prefix = hash.length >= 10 ? hash.substring(0, 10) : hash;
-    return p.join('_conflicts', '$base.$prefix$ext');
+  Future<bool> _exists(Store store, String name) async {
+    try {
+      final s = await store.open(name);
+      await s.drain<void>();
+      return true;
+    } catch (_) {
+      return false;
+    }
   }
 }
 
@@ -182,6 +214,11 @@ String _cleanRelative(String v) {
 bool _ignored(String name) {
   for (final part in name.split('/')) {
     if (part == '_conflicts' || part.startsWith('.')) return true;
+  }
+  final base = name.split('/').last;
+  if (RegExp(r'\.conflict-[0-9a-f]{6,}(?:\.[^.]+)?$', caseSensitive: false)
+      .hasMatch(base)) {
+    return true;
   }
   return false;
 }

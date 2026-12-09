@@ -8,6 +8,16 @@ const gameCollectionType = 'GameCollection';
 const gameRomFileId = 'game';
 const gameSaveFileId = 'gameSave';
 const dsGameType = 'ds';
+const dsCollectionIdentifier = 'com.rileytestut.delta.game.ds';
+
+// Base64-encoded NSKeyedArchiver payload whose archive contains
+// "com.rileytestut.delta.game.ds". Byte-for-byte identical to what Delta
+// writes into record.type; Delta round-trips records through this blob.
+const _dsTypeArchive =
+    'YnBsaXN0MDDUAQIDBAUGBwpYJHZlcnNpb25ZJGFyY2hpdmVyVCR0b3BYJG9iamVjdHMS'
+    'AAGGoF8QD05TS2V5ZWRBcmNoaXZlctEICVRyb290gAGiCwxVJG51bGxfEB1jb20ucmls'
+    'ZXl0ZXN0dXQuZGVsdGEuZ2FtZS5kcwgRGiQpMjdJTFFTVlwAAAAAAAABAQAAAAAAAAAN'
+    'AAAAAAAAAAAAAAAAAAAAfA==';
 
 class FileReference {
   String identifier;
@@ -181,14 +191,27 @@ String newUuid() {
 LocalRecord newDsGameRecord(String sha1Identifier, String name) => LocalRecord(
       type: gameRecordType,
       identifier: sha1Identifier,
-      record: {'type': dsGameType, 'filename': '$name.nds'},
-      files: [FileReference(identifier: gameRomFileId, sha1Hash: sha1Identifier)],
+      record: {
+        'type': _dsTypeArchive,
+        'name': name,
+        'filename': '$sha1Identifier.nds',
+        'isFavorite': false,
+      },
+      files: [
+        FileReference(identifier: gameRomFileId, sha1Hash: sha1Identifier),
+      ],
+      relationships: {
+        'gameCollection': {
+          'type': gameCollectionType,
+          'identifier': dsCollectionIdentifier,
+        },
+      },
     );
 
 LocalRecord newDsGameCollectionRecord() => LocalRecord(
       type: gameCollectionType,
-      identifier: dsGameType,
-      record: {'name': 'Nintendo DS', 'identifier': dsGameType, 'type': dsGameType},
+      identifier: dsCollectionIdentifier,
+      record: {'index': 2004},
     );
 
 LocalRecord newGameSaveRecord(

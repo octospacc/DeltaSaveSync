@@ -1,21 +1,25 @@
 import 'dart:async';
 import 'dart:io';
+
 import 'package:crypto/crypto.dart';
+import 'package:flutter/foundation.dart';
 import 'package:path/path.dart' as p;
 import 'package:saf/saf.dart';
 
-import 'store.dart'; // Entry, sha1OfStream
+import 'saf_holder.dart';
 
 class Entry {
   final String path;
   final String hash;
   final int size;
   final DateTime? modTime;
-  Entry(
-      {required this.path,
-      required this.hash,
-      required this.size,
-      this.modTime});
+
+  Entry({
+    required this.path,
+    required this.hash,
+    required this.size,
+    this.modTime,
+  });
 }
 
 abstract class Store {
@@ -23,15 +27,41 @@ abstract class Store {
   Future<Stream<List<int>>> open(String name);
   Future<void> write(
       String name, Stream<List<int>> data, int size, DateTime modified);
+
+  /// Path used to preserve a file that would otherwise be overwritten.
+  ///
+  /// The default places conflicts under a `_conflicts/` subfolder. Stores that
+  /// cannot create subdirectories (DraStic's custom SAF provider is the known
+  /// offender) override this to use a flat sibling path instead.
+  String conflictPath(String originalPath, String hash) {
+    final ext = p.extension(originalPath);
+    final base = ext.isEmpty
+        ? originalPath
+        : originalPath.substring(0, originalPath.length - ext.length);
+    final prefix = hash.length >= 10 ? hash.substring(0, 10) : hash;
+    return p.join('_conflicts', '$base.$prefix$ext');
+  }
+}
+
+bool _ignored(String name) {
+  for (final part in name.split('/')) {
+    if (part == '_conflicts' || part.startsWith('.')) return true;
+  }
+  final base = name.split('/').last;
+  if (RegExp(r'[-.](?:conflict)-[0-9a-f]{6,}(?:\.[^.]+)?$',
+          caseSensitive: false)
+      .hasMatch(base)) {
+    return true;
+  }
+  return false;
 }
 
 String _cleanRelative(String value) {
-  final v = value.replaceAll('\\', '/');
   final parts = <String>[];
-  for (final p in v.split('/')) {
-    if (p.isEmpty || p == '.') continue;
-    if (p == '..') return '';
-    parts.add(p);
+  for (final segment in value.replaceAll('\\', '/').split('/')) {
+    if (segment.isEmpty || segment == '.') continue;
+    if (segment == '..') return '';
+    parts.add(segment);
   }
   return parts.join('/');
 }
@@ -42,7 +72,6 @@ Future<String> sha1OfStream(Stream<List<int>> stream) async {
 }
 
 /// Tee a stream so each chunk is both passed downstream and fed into SHA-1.
-/// Emits the resulting digest to [sink] when the input completes.
 Stream<List<int>> teeWithSha1(
     Stream<List<int>> input, Sink<Digest> sink) async* {
   final hasher = sha1.startChunkedConversion(sink);
@@ -56,7 +85,7 @@ Stream<List<int>> teeWithSha1(
 // -----------------------------------------------------------------------------
 // Desktop / plain file-system store
 // -----------------------------------------------------------------------------
-class IoStore implements Store {
+class IoStore extends Store {
   final Directory root;
   final Set<String> extensions;
 
@@ -94,8 +123,8 @@ class IoStore implements Store {
   }
 
   @override
-  Future<void> write(String name, Stream<List<int>> data, int size,
-      DateTime modified) async {
+  Future<void> write(
+      String name, Stream<List<int>> data, int size, DateTime modified) async {
     final file = File(p.join(root.path, name));
     await file.parent.create(recursive: true);
     final sink = file.openWrite();
@@ -110,37 +139,71 @@ class IoStore implements Store {
 // -----------------------------------------------------------------------------
 // Android SAF store (content:// URIs)
 // -----------------------------------------------------------------------------
-//
-// Uses the recursive `listFiles`/`listDirs` API (stable across saf 1.x/2.x)
-// instead of `walk`, because `SafWalkEntry` in saf 2.x does not expose
-// `name`, `uri` or `length`. `SafDocumentFile` from listFiles/listDirs does.
-class SafStore implements Store {
+class SafStore extends Store {
   final String rootUri;
   final Saf _saf;
   final Set<String> extensions;
 
   SafStore(this.rootUri, {Saf? saf, Set<String> extensions = const {}})
-      : _saf = saf ?? Saf(),
+      : _saf = saf ?? globalSaf,
         extensions = extensions;
+
+  /// DraStic's custom SAF provider rejects `createDirectory` and reports
+  /// "_conflicts exists and is not a directory" for any attempt to create a
+  /// subfolder. Material Files and the system Files app work fine.
+  bool get _isFlatProvider => rootUri.contains('com.dsemu.drastic.provider');
+
+  @override
+  String conflictPath(String originalPath, String hash) {
+    if (!_isFlatProvider) return super.conflictPath(originalPath, hash);
+
+    final dir = p.dirname(originalPath);
+    final name = p.basename(originalPath);
+    final ext = p.extension(name);
+    final base =
+        ext.isEmpty ? name : name.substring(0, name.length - ext.length);
+    final prefix = hash.length >= 10 ? hash.substring(0, 10) : hash;
+    // Single dot: <base>-conflict-<hash>.<ext>
+    final flat = '$base-conflict-$prefix$ext';
+    return dir == '.' ? flat : p.join(dir, flat);
+  }
 
   @override
   Future<List<Entry>> list({bool metadataOnly = false}) async {
     final result = <Entry>[];
-    await for (final walkEntry in _saf.walk(rootUri)) {
-      final file = walkEntry.file;
-      final rel = walkEntry.relativePath;
-      if (rel.isEmpty || _ignored(rel)) continue;
-      if (extensions.isNotEmpty &&
-          !extensions.contains(p.extension(rel).toLowerCase())) {
-        continue;
+    final skipped = <String>[];
+
+    try {
+      await for (final walkEntry in _saf.walk(rootUri)) {
+        final rel = _cleanRelative(walkEntry.relativePath);
+        if (rel.isEmpty || _ignored(rel)) continue;
+        if (extensions.isNotEmpty &&
+            !extensions.contains(p.extension(rel).toLowerCase())) {
+          continue;
+        }
+        if (metadataOnly) {
+          result.add(Entry(path: rel, hash: '', size: 0));
+          continue;
+        }
+        final file = walkEntry.file;
+        try {
+          final stream = await _saf.readFileStream(file.uri);
+          final hash = await sha1OfStream(stream);
+          result.add(Entry(path: rel, hash: hash, size: file.length ?? 0));
+        } catch (e) {
+          // A single locked/unreadable file must not abort the whole walk.
+          skipped.add('$rel: $e');
+        }
       }
-      if (metadataOnly) {
-        result.add(Entry(path: rel, hash: '', size: 0));
-        continue;
+    } on SafException {
+      for (final s in skipped) {
+        debugPrint('SafStore.list skipped $s');
       }
-      final stream = await _saf.readFileStream(file.uri);
-      final hash = await sha1OfStream(stream);
-      result.add(Entry(path: rel, hash: hash, size: file.length ?? 0));
+      rethrow;
+    }
+
+    for (final s in skipped) {
+      debugPrint('SafStore.list skipped $s');
     }
     return result;
   }
@@ -155,20 +218,111 @@ class SafStore implements Store {
   @override
   Future<void> write(
       String name, Stream<List<int>> data, int size, DateTime modified) async {
-    final parts = name.replaceAll('\\', '/').split('/');
+    // Normalise: drop empty and "." segments, resolve "..".
+    final parts = <String>[];
+    for (final segment in name.replaceAll('\\', '/').split('/')) {
+      if (segment.isEmpty || segment == '.') continue;
+      if (segment == '..') {
+        if (parts.isNotEmpty) parts.removeLast();
+        continue;
+      }
+      parts.add(segment);
+    }
+    if (parts.isEmpty) {
+      throw StateError(
+          'SafStore.write: refusing to write "$name" (empty path after cleaning)');
+    }
     final fileName = parts.removeLast();
-    final parentUri =
-        parts.isEmpty ? rootUri : (await _saf.mkdirp(rootUri, parts)).uri;
-    await _saf.writeFileStream(parentUri, fileName, _mimeFor(fileName), data);
+    if (fileName.isEmpty) {
+      throw StateError(
+          'SafStore.write: refusing to write "$name" (empty filename)');
+    }
+
+    String parentUri;
+    if (parts.isEmpty) {
+      parentUri = rootUri;
+    } else {
+      if (_isFlatProvider) {
+        throw StateError(
+            'SafStore.write: refusing to create subdirectory '
+            '"${parts.join("/")}" inside ${_providerLabel(rootUri)}. '
+            'Use flat paths for this provider.');
+      }
+      try {
+        final dir = await _saf.mkdirp(rootUri, parts);
+        parentUri = dir.uri; // NOT toString()
+      } on SafException catch (e) {
+        debugPrint('SafStore.write: mkdirp($parts) failed: ${e.message}');
+        rethrow;
+      }
+    }
+
+    // Delete an existing document with the same name (case-insensitively)
+    // before writing. saf's writeFileStream always creates; providers such as
+    // Drastic's return null for create-on-existing, which saf surfaces as
+    // SafNotFoundException. Without this step the second sync of any file
+    // fails.
+    final existing = await _findChildUri(parentUri, fileName);
+    if (existing != null) {
+      try {
+        await _saf.delete(existing);
+      } catch (e) {
+        debugPrint('SafStore.write: could not delete existing "$fileName" '
+            '($existing): $e');
+        // If the delete failed, we cannot safely overwrite; let the caller
+        // treat this as a skip rather than silently losing data.
+        throw StateError('could not replace existing "$fileName": $e');
+      }
+    }
+
+    try {
+      await _saf.writeFileStream(parentUri, fileName, _mimeFor(fileName), data);
+    } on SafException catch (e) {
+      debugPrint('SafStore.write: writeFileStream("$fileName") to $parentUri '
+          'failed: ${e.message}');
+      rethrow;
+    }
+  }
+
+  /// Finds a direct child of [parentUri] named [name], falling back to a
+  /// case-insensitive match. Walks only [parentUri], not the whole tree, so
+  /// this is cheap even for large folders.
+  Future<String?> _findChildUri(String parentUri, String name) async {
+    String? caseInsensitive;
+    try {
+      await for (final entry in _saf.walk(parentUri)) {
+        final rel = _cleanRelative(entry.relativePath);
+        // Direct children only: no slash.
+        if (rel.contains('/')) continue;
+        if (rel == name) return entry.file.uri;
+        if (caseInsensitive == null &&
+            rel.toLowerCase() == name.toLowerCase()) {
+          caseInsensitive = entry.file.uri;
+        }
+      }
+    } on SafException catch (e) {
+      // If the folder genuinely can't be listed, treat as "not present";
+      // the subsequent writeFileStream will produce the real error.
+      debugPrint('SafStore.write: could not list $parentUri: ${e.message}');
+    }
+    return caseInsensitive;
   }
 
   Future<String?> _findUri(String target) async {
-    await for (final walkEntry in _saf.walk(rootUri)) {
-      if (walkEntry.relativePath == target) {
-        return walkEntry.file.uri;
+    String? caseInsensitive;
+    try {
+      await for (final entry in _saf.walk(rootUri)) {
+        final rel = _cleanRelative(entry.relativePath);
+        if (rel == target) return entry.file.uri;
+        if (caseInsensitive == null &&
+            rel.toLowerCase() == target.toLowerCase()) {
+          caseInsensitive = entry.file.uri;
+        }
       }
+    } on SafException {
+      rethrow;
     }
-    return null;
+    return caseInsensitive;
   }
 
   static String _mimeFor(String name) {
@@ -181,11 +335,12 @@ class SafStore implements Store {
         return 'application/octet-stream';
     }
   }
-}
 
-bool _ignored(String name) {
-  for (final part in name.split('/')) {
-    if (part == '_conflicts' || part.startsWith('.')) return true;
+  static String _providerLabel(String uri) {
+    try {
+      return Uri.parse(uri).authority;
+    } catch (_) {
+      return uri;
+    }
   }
-  return false;
 }
