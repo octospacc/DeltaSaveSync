@@ -1,0 +1,875 @@
+import 'dart:async';
+import 'dart:convert';
+import 'dart:io';
+import 'package:crypto/crypto.dart';
+import 'package:path/path.dart' as p;
+import 'package:pool/pool.dart';
+import 'package:shared_preferences/shared_preferences.dart';
+
+import 'dropbox_client.dart';
+import 'models.dart';
+import 'store.dart';
+import 'sync_engine.dart';
+
+const _metadataRecordType = 'harmony_recordedObjectType';
+const _metadataRecordIdentifier = 'harmony_recordedObjectIdentifier';
+const _metadataSHA1 = 'harmony_sha1Hash';
+const _metadataAuthor = 'harmony_author';
+const _metadataLocalizedName = 'harmony_localizedName';
+const _metadataLocked = 'harmony_locked';
+const _metadataPreviousVersion = 'harmony_previousVersionIdentifier';
+const _metadataPreviousDate = 'harmony_previousVersionDate';
+const _metadataRelationship = 'harmony_relationshipIdentifier';
+
+const _harmonyPropertyNames = [
+  _metadataRecordType,
+  _metadataRecordIdentifier,
+  'harmony_relationshipIdentifier',
+  _metadataLocked,
+  _metadataPreviousVersion,
+  _metadataPreviousDate,
+  _metadataSHA1,
+  _metadataAuthor,
+  _metadataLocalizedName,
+  'gameID',
+  'gameName',
+];
+
+class DeltaResult {
+  int copied = 0;
+  int skipped = 0;
+  int conflicts = 0;
+  int unmatchedROMs = 0;
+  int unmatchedSaves = 0;
+}
+
+class RemoteGame {
+  final String id;
+  final String name;
+  final String filename;
+  final int size;
+  RemoteGame(this.id, this.name, this.filename, this.size);
+}
+
+class DeltaSyncer {
+  final DropboxClient client;
+  final String dropboxRoot;
+  final Store roms;
+  final Store saves;
+  final Direction direction;
+  final Map<String, SyncState> state;
+  final Set<String>? onlyGameIds;
+
+  /// ".dsv" for DraStic, ".sav" for melonDS.
+  final String saveExtension;
+
+  String templateId = '';
+
+  DeltaSyncer({
+    required this.client,
+    this.dropboxRoot = '/Delta Emulator',
+    required this.roms,
+    required this.saves,
+    required this.direction,
+    required this.state,
+    this.onlyGameIds,
+    required this.saveExtension,
+  });
+
+  Future<DeltaResult> sync() async {
+    final records = await _remoteRecords();
+    final games = <String, _RemoteRecord>{};
+    final gameSaves = <String, _RemoteRecord>{};
+    final collections = <String, _RemoteRecord>{};
+
+    for (final r in records) {
+      switch (r.data.type) {
+        case gameRecordType:
+          if (r.data.isDsGame()) {
+            if (games.containsKey(r.data.identifier)) {
+              throw StateError('duplicate Delta game ${r.data.identifier}');
+            }
+            games[r.data.identifier] = r;
+          }
+          break;
+        case gameCollectionType:
+          collections[r.data.identifier] = r;
+          break;
+        case gameSaveRecordType:
+          final gameId = r.gameId.isNotEmpty ? r.gameId : r.data.identifier;
+          final current = gameSaves[gameId];
+          gameSaves[gameId] = _preferSave(current, r);
+          break;
+      }
+    }
+
+    if (onlyGameIds != null) {
+      for (final id in onlyGameIds!) {
+        final g = games[id];
+        if (g == null)
+          throw StateError('selected game $id is no longer available');
+        final rom = g.data.file(gameRomFileId);
+        if (rom == null || !_isSha1(rom.sha1Hash)) {
+          throw StateError('selected game $id has no downloadable ROM');
+        }
+      }
+    }
+
+    final romEntries = await _sorted(roms);
+    final romByName = <String, List<Entry>>{};
+    final localRomHashes = <String, String>{};
+    final localRomSizes = <String, int>{};
+    for (final e in romEntries) {
+      romByName.putIfAbsent(p.basename(e.path).toLowerCase(), () => []).add(e);
+      localRomHashes[e.path] = e.hash;
+      localRomSizes[e.path] = e.size;
+    }
+
+    final localRomByGame = <String, Entry>{};
+    final usedRoms = <String>{};
+    for (final gameId in games.keys.toList()..sort()) {
+      final game = games[gameId]!;
+      final romName = p.basename(game.data.stringField('filename'));
+      final match =
+          _matchLocalRom(romName, game, romByName, romEntries, localRomHashes);
+      if (match == null) continue;
+      if (usedRoms.contains(match.path)) {
+        throw StateError(
+            'local ROM ${match.path} matches multiple Delta games');
+      }
+      localRomByGame[gameId] = match;
+      usedRoms.add(match.path);
+    }
+
+    // Create Delta Game records for new local ROMs (upload / two-way only).
+    if (direction != Direction.download) {
+      for (final e in romEntries) {
+        if (usedRoms.contains(e.path)) continue;
+        final sha = e.hash;
+        if (games.containsKey(sha)) {
+          localRomByGame[sha] = e;
+          usedRoms.add(e.path);
+          continue;
+        }
+        if (!collections.containsKey(dsGameType)) {
+          final c = _RemoteRecord(data: newDsGameCollectionRecord());
+          await _uploadRecord(c);
+          collections[dsGameType] = c;
+        }
+        final name = p.basenameWithoutExtension(e.path);
+        final g = _RemoteRecord(data: newDsGameRecord(sha, name));
+        games[sha] = g;
+        localRomByGame[sha] = e;
+        usedRoms.add(e.path);
+      }
+    }
+
+    final saveEntries = await _sorted(saves);
+    final saveByStem = <String, List<Entry>>{};
+    for (final e in saveEntries) {
+      final stem = p.basenameWithoutExtension(e.path).toLowerCase();
+      saveByStem.putIfAbsent(stem, () => []).add(e);
+    }
+    final usedSaves = <String>{};
+    final result = DeltaResult();
+    final usedDest = <String>{for (final e in romEntries) e.path.toLowerCase()};
+
+    final gameIds = games.keys.toList()..sort();
+    for (final gameId in gameIds) {
+      if (onlyGameIds != null && !onlyGameIds!.contains(gameId)) continue;
+      final game = games[gameId]!;
+      final localRom = localRomByGame[gameId];
+      var romLocalName = localRom?.path;
+      if (romLocalName == null) {
+        romLocalName = _desiredRomFilename(game, usedDest);
+      }
+      final remoteRom = game.data.file(gameRomFileId);
+
+      if (localRom != null || remoteRom != null) {
+        final r = await _syncFile(
+          store: roms,
+          local: localRom,
+          localHash:
+              localRom != null ? (localRomHashes[localRom.path] ?? '') : '',
+          localSize: localRom != null ? localRomSizes[localRom.path] ?? 0 : 0,
+          remote: remoteRom,
+          remoteHash: remoteRom?.sha1Hash ?? '',
+          record: game,
+          recordType: gameRecordType,
+          gameName: game.data.gameName(),
+          localName: romLocalName,
+        );
+        if (localRom == null && r.copied > 0)
+          usedDest.add(romLocalName.toLowerCase());
+        _add(result, r);
+      }
+
+      final saveRecord = gameSaves[gameId];
+
+      // The file on disk must use the emulator's save extension, not the ROM's.
+      // DraStic: gameid.nds -> gameid.dsv
+      // melonDS: gameid.nds -> gameid.sav
+      final saveLocalName =
+          p.basenameWithoutExtension(romLocalName) + saveExtension;
+
+      final localSave = _findSave(saveLocalName, saveByStem);
+      if (localSave != null) usedSaves.add(localSave.path);
+      final remoteSave = saveRecord?.data.file(gameSaveFileId);
+      if (localSave == null && remoteSave == null) continue;
+
+      var record = saveRecord;
+      if (record == null &&
+          localSave != null &&
+          direction != Direction.download) {
+        record = _RemoteRecord(
+          data: newGameSaveRecord(
+            gameId,
+            DateTime.now(),
+            '',
+            FileReference(identifier: gameSaveFileId),
+          ),
+        )..gameId = gameId;
+        gameSaves[gameId] = record;
+      }
+      if (record == null) continue;
+
+      String localSaveHash = '';
+      int localSaveSize = 0;
+      if (localSave != null) {
+        localSaveHash = await sha1OfStream(await saves.open(localSave.path));
+        localSaveSize = localSave.size;
+      }
+      final sr = await _syncFile(
+        store: saves,
+        local: localSave,
+        localHash: localSaveHash,
+        localSize: localSaveSize,
+        remote: remoteSave,
+        remoteHash: remoteSave?.sha1Hash ?? '',
+        record: record,
+        recordType: gameSaveRecordType,
+        gameName: game.data.gameName(),
+        localName: saveLocalName,
+      );
+      _add(result, sr);
+    }
+
+    for (final e in romEntries) {
+      if (!usedRoms.contains(e.path)) result.unmatchedROMs++;
+    }
+    for (final e in saveEntries) {
+      if (!usedSaves.contains(e.path)) result.unmatchedSaves++;
+    }
+    return result;
+  }
+
+  Future<List<RemoteGame>> listRemoteGames() async {
+    final records = await _remoteRecords();
+
+    final games = <RemoteGame>[];
+    var gameRecords = 0;
+    var dsGames = 0;
+    var withROM = 0;
+
+    for (final r in records) {
+      if (r.data.type != gameRecordType) continue;
+      gameRecords++;
+      if (!r.data.isDsGame()) continue;
+      dsGames++;
+
+      // Prefer the file reference. Delta imports set the record identifier to
+      // the ROM's SHA-1, so fall back to that when sha1Hash is not populated.
+      final rom = r.data.file(gameRomFileId);
+      var romSha1 = rom?.sha1Hash ?? '';
+      if (romSha1.isEmpty && _isSha1(r.data.identifier)) {
+        romSha1 = r.data.identifier;
+      }
+      if (!_isSha1(romSha1)) continue;
+      withROM++;
+
+      games.add(RemoteGame(
+        r.data.identifier,
+        r.data.gameName(),
+        r.data.stringField('filename'),
+        rom?.size ?? 0,
+      ));
+    }
+
+    if (games.isEmpty) {
+      throw StateError(
+        'No downloadable Nintendo DS games found in Dropbox '
+        '(${records.length} Harmony records, $gameRecords Game records, '
+        '$dsGames DS games, $withROM ROM attachments with a valid SHA-1). '
+        'Check that at least one DS game is imported in Delta with its ROM '
+        'present, and that the access token has Full Dropbox scope.',
+      );
+    }
+
+    games.sort((a, b) {
+      final n = a.name.toLowerCase().compareTo(b.name.toLowerCase());
+      return n != 0 ? n : a.id.compareTo(b.id);
+    });
+    return games;
+  }
+
+  // ---------------------------------------------------------------------------
+  // File sync
+  // ---------------------------------------------------------------------------
+  Future<DeltaResult> _syncFile({
+    required Store store,
+    required Entry? local,
+    required String localHash,
+    required int localSize,
+    required FileReference? remote,
+    required String remoteHash,
+    required _RemoteRecord record,
+    required String recordType,
+    required String gameName,
+    required String localName,
+  }) async {
+    final result = DeltaResult();
+    final key =
+        '$recordType/${record.data.identifier}/${remote?.identifier ?? gameRomFileId}';
+
+    if (local == null && remote == null) return result;
+    if (local == null) {
+      if (direction == Direction.upload) {
+        result.skipped++;
+        return result;
+      }
+      await _downloadFile(store, record, remote!, recordType, localName, key);
+      result.copied++;
+      return result;
+    }
+    if (remote == null) {
+      if (direction == Direction.download) {
+        result.skipped++;
+        return result;
+      }
+      await _uploadFile(store, local, localHash, localSize, record, recordType,
+          gameName, key);
+      result.copied++;
+      return result;
+    }
+    if (localHash == remoteHash) {
+      state[key] = SyncState(localHash, remoteHash);
+      result.skipped++;
+      return result;
+    }
+
+    switch (direction) {
+      case Direction.upload:
+        await _uploadFile(store, local, localHash, localSize, record,
+            recordType, gameName, key);
+        result.copied++;
+        break;
+      case Direction.download:
+        await _preserveLocal(store, local, localHash);
+        await _downloadFile(store, record, remote, recordType, localName, key);
+        result.copied++;
+        result.conflicts++;
+        break;
+      case Direction.bidirectional:
+        final baseline = state[key];
+        if (baseline != null &&
+            localHash == baseline.localHash &&
+            remoteHash == baseline.remoteHash) {
+          result.skipped++;
+          return result;
+        }
+        final localChanged =
+            baseline != null && localHash != baseline.localHash;
+        final remoteChanged =
+            baseline != null && remoteHash != baseline.remoteHash;
+        if (localChanged && !remoteChanged) {
+          await _uploadFile(store, local, localHash, localSize, record,
+              recordType, gameName, key);
+          result.copied++;
+        } else if (remoteChanged && !localChanged) {
+          await _preserveLocal(store, local, localHash);
+          await _downloadFile(
+              store, record, remote, recordType, localName, key);
+          result.copied++;
+        } else {
+          // Unresolved conflict — do NOT update state.
+          await _preserveLocal(store, local, localHash);
+          await _preserveRemote(record, remote);
+          result.conflicts++;
+        }
+        break;
+    }
+    return result;
+  }
+
+  Future<void> _uploadFile(
+    Store store,
+    Entry local,
+    String localHash,
+    int localSize,
+    _RemoteRecord record,
+    String recordType,
+    String gameName,
+    String key,
+  ) async {
+    if (record.metadata[_metadataLocked] == 'true') {
+      throw StateError('Delta record ${record.data.identifier} is locked');
+    }
+    final fileId =
+        recordType == gameRecordType ? gameRomFileId : gameSaveFileId;
+    final remotePath = _attachmentPath(
+        recordType, record.data.identifier, fileId, record.data.file(fileId));
+    final digestOut = _DigestOut();
+    final stream = await store.open(local.path);
+    final teed = teeWithSha1(stream, digestOut);
+    final uploaded = await client.uploadStream(
+      remotePath,
+      teed,
+      localSize,
+      UploadOptions(
+        mode: WriteMode(tag: 'overwrite'),
+        clientTime: local.modTime ?? DateTime.now(),
+        propertyGroups: [
+          PropertyGroup(templateId: templateId, fields: [
+            // Attachments are NOT records. They only declare which record
+            // they belong to, plus their own SHA-1. No harmony_recordedObjectType,
+            // no harmony_recordedObjectIdentifier.
+            PropertyField(name: _metadataRelationship, value: fileId),
+            PropertyField(name: _metadataSHA1, value: localHash),
+          ]),
+        ],
+      ),
+    );
+    final actual = digestOut.value.toString();
+    if (actual != localHash) {
+      throw StateError('local file ${local.path} changed during sync; retry');
+    }
+    if (recordType == gameSaveRecordType) {
+      record.data.setStringField('sha1', actual);
+      record.data
+          .setDateField('modifiedDate', appleReferenceTime(DateTime.now()));
+    }
+    record.data.setFile(FileReference(
+      identifier: fileId,
+      sha1Hash: actual,
+      remoteIdentifier: uploaded.pathLower,
+      versionIdentifier: uploaded.rev,
+      size: localSize,
+    ));
+    if (record.gameName.isEmpty) record.gameName = gameName;
+    await _uploadRecord(record);
+    state[key] = SyncState(actual, actual);
+  }
+
+  Future<void> _downloadFile(
+    Store store,
+    _RemoteRecord record,
+    FileReference remote,
+    String recordType,
+    String localName,
+    String key,
+  ) async {
+    final remotePath =
+        _downloadTargetPath(recordType, record.data.identifier, remote);
+    final stream =
+        await client.downloadStream(remotePath, rev: remote.versionIdentifier);
+    final temp = await _spoolToTemp(stream, remote.sha1Hash, remotePath);
+    try {
+      await store.write(localName, temp.openRead(), temp.lengthSync(),
+          record.file?.clientTime ?? DateTime.now());
+      state[key] = SyncState(remote.sha1Hash, remote.sha1Hash);
+    } finally {
+      await temp.delete().catchError((_) => temp);
+    }
+  }
+
+  Future<File> _spoolToTemp(
+      Stream<List<int>> stream, String expectedSha1, String label) async {
+    final temp = File(
+        '${Directory.systemTemp.path}/savesync-${DateTime.now().microsecondsSinceEpoch}');
+    final sink = temp.openWrite();
+    final digestSink = _DigestOut();
+    final hasher = sha1.startChunkedConversion(digestSink);
+    try {
+      await for (final chunk in stream) {
+        hasher.add(chunk);
+        sink.add(chunk);
+      }
+      await sink.close();
+      hasher.close();
+      final actual = digestSink.value.toString();
+      if (actual.toLowerCase() != expectedSha1.toLowerCase()) {
+        throw StateError('Delta attachment $label failed SHA-1 check');
+      }
+      return temp;
+    } catch (e) {
+      await sink.close().catchError((_) {});
+      await temp.delete().catchError((_) => temp);
+      rethrow;
+    }
+  }
+
+  Future<void> _preserveLocal(Store store, Entry local, String hash) async {
+    final conflict = _conflictPath(local.path, hash);
+    final stream = await store.open(local.path);
+    await store.write(
+        conflict, stream, local.size, local.modTime ?? DateTime.now());
+  }
+
+  Future<void> _preserveRemote(
+      _RemoteRecord record, FileReference remote) async {
+    final remotePath =
+        _downloadTargetPath(record.data.type, record.data.identifier, remote);
+    final stream =
+        await client.downloadStream(remotePath, rev: remote.versionIdentifier);
+    final temp = await _spoolToTemp(stream, remote.sha1Hash, remotePath);
+    try {
+      final conflict = _conflictPath(
+          _attachmentPath(record.data.type, record.data.identifier,
+              remote.identifier, remote),
+          remote.sha1Hash);
+      await client.uploadStream(
+        conflict,
+        temp.openRead(),
+        temp.lengthSync(),
+        UploadOptions(mode: WriteMode(tag: 'add')),
+      );
+    } finally {
+      await temp.delete().catchError((_) => temp);
+    }
+  }
+
+  // ---------------------------------------------------------------------------
+  // Harmony records
+  // ---------------------------------------------------------------------------
+
+  Future<void> _uploadRecord(_RemoteRecord record) async {
+    if (record.metadata[_metadataLocked] == 'true') {
+      throw StateError('Delta record ${record.data.identifier} is locked');
+    }
+    record.data.refreshSha1Hash();
+    final metadata = Map<String, String>.from(record.metadata);
+    metadata[_metadataRecordType] = record.data.type;
+    metadata[_metadataRecordIdentifier] = record.data.identifier;
+    metadata[_metadataSHA1] = record.data.sha1Hash!;
+    metadata[_metadataAuthor] = 'Delta Save Sync';
+    var localized = record.data.gameName();
+    if (localized.isEmpty) localized = record.gameName;
+    metadata[_metadataLocalizedName] = localized;
+    if (record.data.type == gameSaveRecordType) {
+      metadata['gameID'] =
+          record.gameId.isNotEmpty ? record.gameId : record.data.identifier;
+      metadata['gameName'] = localized;
+    }
+
+    String remotePath;
+    UploadOptions options;
+    if (record.file != null && record.file!.pathDisplay.isNotEmpty) {
+      remotePath = record.file!.pathDisplay;
+      options = UploadOptions(
+        mode: WriteMode(tag: 'update', rev: record.file!.rev),
+        clientTime: DateTime.now(),
+        strictConflict: true,
+      );
+    } else {
+      remotePath =
+          '${DropboxClient.cleanPath(dropboxRoot)}/${record.data.type}-${record.data.identifier}';
+      options = UploadOptions(
+        mode: WriteMode(tag: 'add'),
+        clientTime: DateTime.now(),
+        strictConflict: true,
+      );
+    }
+    options.propertyGroups = [
+      PropertyGroup(
+        templateId: templateId,
+        fields: metadata.entries
+            .map((e) => PropertyField(name: e.key, value: e.value))
+            .toList(),
+      ),
+    ];
+    final body = utf8.encode(jsonEncode(record.data.toJson()));
+    final uploaded = await client.uploadStream(
+      remotePath,
+      Stream.value(body),
+      body.length,
+      options,
+    );
+    record.file = uploaded;
+    record.metadata = metadata;
+  }
+
+  // ---------------------------------------------------------------------------
+  // Matching helpers
+  // ---------------------------------------------------------------------------
+  Entry? _matchLocalRom(
+    String name,
+    _RemoteRecord game,
+    Map<String, List<Entry>> byName,
+    List<Entry> entries,
+    Map<String, String> hashes,
+  ) {
+    final byHash = _findRomByHash(entries, hashes, game.data.identifier);
+    if (byHash != null) return byHash;
+    final remote = game.data.file(gameRomFileId);
+    if (remote != null && remote.sha1Hash.isNotEmpty) {
+      return _findRomByHash(entries, hashes, remote.sha1Hash);
+    }
+    if (_isSha1(game.data.identifier)) return null;
+    final candidates = byName[p.basename(name).toLowerCase()];
+    if (candidates != null && candidates.length == 1) return candidates.first;
+    if (candidates != null && candidates.length > 1) {
+      throw StateError('multiple local ROMs match Delta filename "$name"');
+    }
+    return null;
+  }
+
+  Entry? _findRomByHash(
+      List<Entry> entries, Map<String, String> hashes, String expected) {
+    if (expected.isEmpty) return null;
+    Entry? match;
+    for (final e in entries) {
+      if (hashes[e.path]?.toLowerCase() == expected.toLowerCase()) {
+        if (match != null)
+          throw StateError('multiple local ROMs match SHA-1 $expected');
+        match = e;
+      }
+    }
+    return match;
+  }
+
+  Entry? _findSave(String name, Map<String, List<Entry>> byStem) {
+    final stem = p.basenameWithoutExtension(name).toLowerCase();
+    final candidates = byStem[stem];
+    if (candidates != null && candidates.length == 1) return candidates.first;
+    if (candidates != null && candidates.length > 1) {
+      throw StateError('multiple local saves match game "$name"');
+    }
+    return null;
+  }
+
+  static String _desiredRomFilename(_RemoteRecord game, Set<String> used) {
+    var base = p.basename(game.data.stringField('filename'));
+    if (base.isEmpty) base = '${game.data.gameName()}.nds';
+    if (!used.contains(base.toLowerCase())) return base;
+    final stem = p.basenameWithoutExtension(base);
+    final ext = p.extension(base);
+    for (var i = 2;; i++) {
+      final candidate = '$stem ($i)$ext';
+      if (!used.contains(candidate.toLowerCase())) return candidate;
+    }
+  }
+
+  static String _attachmentPath(
+      String type, String id, String fileId, FileReference? remote) {
+    final base =
+        '${clientClean(type)}/$id/${fileId.isEmpty ? (type == gameRecordType ? gameRomFileId : gameSaveFileId) : fileId}';
+    if (remote?.remoteIdentifier != null &&
+        remote!.remoteIdentifier!.isNotEmpty) {
+      return remote.remoteIdentifier!;
+    }
+    return '/Delta Emulator/$base';
+  }
+
+  static String _downloadTargetPath(
+      String type, String id, FileReference remote) {
+    if (remote.remoteIdentifier != null &&
+        remote.remoteIdentifier!.isNotEmpty) {
+      return remote.remoteIdentifier!;
+    }
+    return '/Delta Emulator/${clientClean(type)}/$id/${remote.identifier}';
+  }
+
+  static String clientClean(String s) => s.replaceAll('\\', '/').trim();
+
+  static String _conflictPath(String original, String hash) {
+    final ext = p.extension(original);
+    final base = original.substring(0, original.length - ext.length);
+    return p.join('_conflicts', '$base.${hash.substring(0, 10)}$ext');
+  }
+
+  static bool _isSha1(String v) =>
+      v.length == 40 && RegExp(r'^[0-9a-fA-F]{40}$').hasMatch(v);
+
+  static bool _isJson(List<int> bytes) {
+    try {
+      jsonDecode(utf8.decode(bytes));
+      return true;
+    } catch (_) {
+      return false;
+    }
+  }
+
+  static bool _isCandidateHarmonyFile(DropboxFileMetadata f) {
+    final base = p.basename(f.pathDisplay).toLowerCase();
+    return base.startsWith('game-') ||
+        base.startsWith('gamesave-') ||
+        base.startsWith('gamecollection-');
+  }
+
+  static Map<String, String> _propertyValues(
+      List<PropertyGroup> groups, String templateId) {
+    final map = <String, String>{};
+    for (final g in groups) {
+      if (g.templateId != templateId) continue;
+      for (final f in g.fields) map[f.name] = f.value;
+    }
+    return map;
+  }
+
+  static _RemoteRecord _preferSave(_RemoteRecord? a, _RemoteRecord b) {
+    if (a == null) return b;
+    final da = a.data.record['modifiedDate'] as num? ?? 0;
+    final db = b.data.record['modifiedDate'] as num? ?? 0;
+    return db > da ? b : a;
+  }
+
+  Future<List<Entry>> _sorted(Store store) async {
+    final entries = await store.list();
+    entries.sort((a, b) => a.path.compareTo(b.path));
+    return entries;
+  }
+
+  static void _add(DeltaResult target, DeltaResult r) {
+    target.copied += r.copied;
+    target.skipped += r.skipped;
+    target.conflicts += r.conflicts;
+  }
+
+  static Future<List<int>> _collect(Stream<List<int>> s) async {
+    final b = BytesBuilder(copy: false);
+    await for (final c in s) b.add(c);
+    return b.takeBytes();
+  }
+
+  Future<List<_RemoteRecord>> _remoteRecords() async {
+    await client.ensureFolder(dropboxRoot);
+
+    // Cache the template ID: this alone removes 2–5 API calls per sync.
+    final prefs = await SharedPreferences.getInstance();
+    templateId = prefs.getString('harmony.template.id') ?? '';
+    if (templateId.isEmpty) {
+      templateId = await client.ensureHarmonyTemplate(_harmonyPropertyNames);
+      await prefs.setString('harmony.template.id', templateId);
+    }
+
+    final files = await client.listWithProperties(dropboxRoot, templateId);
+
+    // ---- Phase 1: cheap local filtering. No network I/O here. ----
+    final candidates = <_RecordCandidate>[];
+    for (final file in files) {
+      final metadata = _propertyValues(file.propertyGroups, templateId);
+      final relationship = metadata[_metadataRelationship] ?? '';
+      if (relationship.isNotEmpty) continue; // attachment, not a record
+      if (file.size > 2 * 1024 * 1024) continue; // JSON records are tiny
+
+      final recordType = metadata[_metadataRecordType];
+      final fromMetadata = recordType != null && recordType.isNotEmpty;
+      if (fromMetadata &&
+          recordType != gameRecordType &&
+          recordType != gameCollectionType &&
+          recordType != gameSaveRecordType) {
+        continue;
+      }
+      if (!fromMetadata && !_isCandidateHarmonyFile(file)) continue;
+
+      candidates.add(_RecordCandidate(file, metadata, fromMetadata));
+    }
+
+    // ---- Phase 2: fetch the small JSON bodies with bounded concurrency. ----
+    // 6 concurrent requests is enough to hide latency without hammering Dropbox.
+    final pool = Pool(6);
+    final decoded = await Future.wait(
+      candidates.map((c) => pool.withResource(() => _fetchRecord(c))),
+    );
+    await pool.close();
+
+    return decoded.whereType<_RemoteRecord>().toList();
+  }
+
+  Future<_RemoteRecord?> _fetchRecord(_RecordCandidate c) async {
+    try {
+      final stream =
+          await client.downloadStream(c.file.pathDisplay, rev: c.file.rev);
+      final bytes = await _collect(stream);
+      if (!c.fromMetadata && !_isJson(bytes)) return null;
+
+      final record = LocalRecord.fromJson(
+          jsonDecode(utf8.decode(bytes)) as Map<String, dynamic>);
+
+      if (c.fromMetadata) {
+        if (record.type != c.metadata[_metadataRecordType] ||
+            record.identifier != c.metadata[_metadataRecordIdentifier]) {
+          throw StateError('metadata mismatch for ${c.file.pathDisplay}');
+        }
+      } else {
+        if (record.type != gameRecordType &&
+            record.type != gameCollectionType &&
+            record.type != gameSaveRecordType) {
+          return null;
+        }
+        if (p.basename(c.file.pathDisplay) !=
+            '${record.type}-${record.identifier}') {
+          return null;
+        }
+      }
+
+      String gameId = '';
+      if (record.type == gameSaveRecordType) {
+        final rel = record.relationships['game'] as Map?;
+        if (rel == null ||
+            rel['type'] != gameRecordType ||
+            (rel['identifier'] as String? ?? '').isEmpty) {
+          throw StateError(
+              'GameSave ${c.file.pathDisplay} has an invalid game relationship');
+        }
+        gameId = rel['identifier'] as String;
+      }
+
+      final name = c.metadata[_metadataLocalizedName] ??
+          c.metadata['gameName'] ??
+          record.gameName();
+      return _RemoteRecord(
+        file: c.file,
+        metadata: c.metadata,
+        data: record,
+        gameName: name,
+        gameId: gameId,
+      );
+    } catch (_) {
+      if (!c.fromMetadata) return null; // best-effort legacy files
+      rethrow;
+    }
+  }
+}
+
+class _RecordCandidate {
+  final DropboxFileMetadata file;
+  final Map<String, String> metadata;
+  final bool fromMetadata;
+  _RecordCandidate(this.file, this.metadata, this.fromMetadata);
+}
+
+class _RemoteRecord {
+  DropboxFileMetadata? file;
+  Map<String, String> metadata;
+  LocalRecord data;
+  String gameName;
+  String gameId;
+
+  _RemoteRecord({
+    this.file,
+    Map<String, String>? metadata,
+    required this.data,
+    this.gameName = '',
+    this.gameId = '',
+  }) : metadata = metadata ?? {};
+}
+
+class _DigestOut implements Sink<Digest> {
+  Digest? _value;
+  Digest get value => _value!;
+  @override
+  void add(Digest data) => _value = data;
+  @override
+  void close() {}
+}
