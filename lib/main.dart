@@ -8,6 +8,7 @@ import 'package:flutter/material.dart';
 import 'package:saf/saf.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
+import 'cancellation.dart';
 import 'delta_sync.dart';
 import 'dropbox_auth.dart';
 import 'dropbox_client.dart';
@@ -65,6 +66,7 @@ class _HomePageState extends State<HomePage> {
   String? _saveUri;
   bool _busy = false;
   bool _signedIn = false;
+  CancellationToken? _cancelToken;
 
   @override
   void initState() {
@@ -226,6 +228,8 @@ class _HomePageState extends State<HomePage> {
       dir = _direction;
     }
 
+    final token = CancellationToken();
+    _cancelToken = token;
     setState(() => _busy = true);
     _status.value = exportSha1s != null
         ? 'Exporting games to Dropbox…'
@@ -235,14 +239,14 @@ class _HomePageState extends State<HomePage> {
 
     try {
       final prefs = await SharedPreferences.getInstance();
-      final token = await _auth.accessToken();
+      final accessToken = await _auth.accessToken();
 
-      final client = DropboxClient(token);
+      final client = DropboxClient(accessToken);
       final romStore = _store(_romUri!, {'.nds'});
       final saveExts = _platform == 'DraStic' ? {'.dsv', '.sav'} : {'.sav'};
       final saveStore = _store(_saveUri!, saveExts);
 
-      final identity = '$token\x00$_romUri\x00$_saveUri';
+      final identity = '$accessToken\x00$_romUri\x00$_saveUri';
       final stateKey =
           'sync.native.$_platform.${sha256.convert(utf8.encode(identity))}';
 
@@ -265,6 +269,7 @@ class _HomePageState extends State<HomePage> {
         onlyGameIds: onlyGameIds,
         exportSha1s: exportSha1s,
         saveExtension: _platform == 'DraStic' ? '.dsv' : '.sav',
+        cancel: token,
       );
 
       DeltaResult? result;
@@ -274,6 +279,8 @@ class _HomePageState extends State<HomePage> {
           result = await syncer.sync();
           lastError = null;
           break;
+        } on SyncCancelledException {
+          rethrow;   // never retry a user-initiated cancel
         } on Exception catch (e) {
           lastError = e;
           final retryable = e is SafException || e is StateError;
@@ -285,23 +292,31 @@ class _HomePageState extends State<HomePage> {
           }
         }
       }
+
+      // Save state in both the success and cancel paths.
+      await prefs.setString(stateKey,
+          jsonEncode(state.map((k, v) => MapEntry(k, v.toJson()))));
+
       if (result == null) {
         throw lastError ?? StateError('sync returned no result');
       }
-
-      await prefs.setString(stateKey,
-          jsonEncode(state.map((k, v) => MapEntry(k, v.toJson()))));
 
       _status.value =
           'Done: ${result.copied} copied, ${result.skipped} unchanged, '
           '${result.conflicts} conflicts preserved, '
           '${result.unmatchedROMs} ROMs and ${result.unmatchedSaves} saves unmatched.';
+    } on SyncCancelledException {
+      // State was already saved above if we reached that point; if we were
+      // cancelled during the preflight or token fetch, there is nothing
+      // to save.
+      _status.value = 'Cancelled. Any completed transfers are saved.';
     } on SafException catch (e) {
       await _handleSafError(e);
     } catch (e) {
       _status.value = 'Sync stopped. No files were deleted.';
       _error(e.toString());
     } finally {
+      if (identical(_cancelToken, token)) _cancelToken = null;
       if (mounted) setState(() => _busy = false);
     }
   }
@@ -312,22 +327,27 @@ class _HomePageState extends State<HomePage> {
       _error(problem);
       return;
     }
+
+    final token = CancellationToken();
+    _cancelToken = token;
     setState(() => _busy = true);
     _status.value = 'Loading Nintendo DS games from Dropbox…';
 
     Set<String>? pendingSelection;
     try {
-      final token = await _auth.accessToken();
+      final accessToken = await _auth.accessToken();
       final syncer = DeltaSyncer(
-        client: DropboxClient(token),
+        client: DropboxClient(accessToken),
         roms: _store(_romUri!, {'.nds'}),
         saves: _store(
             _saveUri!, _platform == 'DraStic' ? {'.dsv', '.sav'} : {'.sav'}),
         direction: Direction.download,
         state: {},
         saveExtension: _platform == 'DraStic' ? '.dsv' : '.sav',
+        cancel: token,
       );
       final info = await syncer.browse();
+
       if (info.remoteGames.isEmpty) {
         _status.value = 'No downloadable Nintendo DS games found in Dropbox.';
         return;
@@ -336,8 +356,10 @@ class _HomePageState extends State<HomePage> {
       final selected = <String>{};
       _status.value = 'Choose games to import.';
       if (!mounted) return;
+
       await showDialog<void>(
         context: context,
+        barrierDismissible: false,
         builder: (ctx) => StatefulBuilder(
           builder: (ctx, setDialog) => AlertDialog(
             title: const Text('Import games from Dropbox'),
@@ -394,12 +416,15 @@ class _HomePageState extends State<HomePage> {
       if (pendingSelection != null && pendingSelection!.isNotEmpty) {
         await _sync(onlyGameIds: pendingSelection);
       }
+    } on SyncCancelledException {
+      _status.value = 'Cancelled.';
     } on SafException catch (e) {
       await _handleSafError(e);
     } catch (e) {
       _status.value = 'Could not list Dropbox games.';
       _error(e.toString());
     } finally {
+      if (identical(_cancelToken, token)) _cancelToken = null;
       if (mounted) setState(() => _busy = false);
     }
   }
@@ -410,22 +435,27 @@ class _HomePageState extends State<HomePage> {
       _error(problem);
       return;
     }
+
+    final token = CancellationToken();
+    _cancelToken = token;
     setState(() => _busy = true);
     _status.value = 'Scanning local games…';
 
     Set<String>? pendingSelection;
     try {
-      final token = await _auth.accessToken();
+      final accessToken = await _auth.accessToken();
       final syncer = DeltaSyncer(
-        client: DropboxClient(token),
+        client: DropboxClient(accessToken),
         roms: _store(_romUri!, {'.nds'}),
         saves: _store(
             _saveUri!, _platform == 'DraStic' ? {'.dsv', '.sav'} : {'.sav'}),
         direction: Direction.upload,
         state: {},
         saveExtension: _platform == 'DraStic' ? '.dsv' : '.sav',
+        cancel: token,
       );
       final info = await syncer.browse();
+
       if (info.localGames.isEmpty) {
         _status.value = 'No local Nintendo DS ROMs found.';
         return;
@@ -434,8 +464,10 @@ class _HomePageState extends State<HomePage> {
       final selected = <String>{};
       _status.value = 'Choose games to export.';
       if (!mounted) return;
+
       await showDialog<void>(
         context: context,
+        barrierDismissible: false,
         builder: (ctx) => StatefulBuilder(
           builder: (ctx, setDialog) => AlertDialog(
             title: const Text('Export local games to Dropbox'),
@@ -491,12 +523,15 @@ class _HomePageState extends State<HomePage> {
       if (pendingSelection != null && pendingSelection!.isNotEmpty) {
         await _sync(exportSha1s: pendingSelection);
       }
+    } on SyncCancelledException {
+      _status.value = 'Cancelled.';
     } on SafException catch (e) {
       await _handleSafError(e);
     } catch (e) {
       _status.value = 'Could not export games.';
       _error(e.toString());
     } finally {
+      if (identical(_cancelToken, token)) _cancelToken = null;
       if (mounted) setState(() => _busy = false);
     }
   }
@@ -580,7 +615,7 @@ class _HomePageState extends State<HomePage> {
               DropdownMenuItem(value: 'DraStic', child: Text('DraStic')),
               DropdownMenuItem(value: 'melonDS', child: Text('melonDS')),
             ],
-            onChanged: (v) async {
+            onChanged: _busy ? null : (v) async {          // <-- gated
               if (v == null) return;
               setState(() => _platform = v);
               final p = await SharedPreferences.getInstance();
@@ -609,7 +644,9 @@ class _HomePageState extends State<HomePage> {
             items: Direction.values
                 .map((d) => DropdownMenuItem(value: d, child: Text(d.name)))
                 .toList(),
-            onChanged: (v) => setState(() => _direction = v ?? _direction),
+            onChanged: _busy                                // <-- gated
+                ? null
+                : (v) => setState(() => _direction = v ?? _direction),
           ),
           const SizedBox(height: 16),
           FilledButton(
@@ -626,6 +663,28 @@ class _HomePageState extends State<HomePage> {
             onPressed: _busy ? null : _exportGames,
             child: const Text('Export games to Dropbox'),
           ),
+          if (_busy) ...[                                  // <-- new
+            const SizedBox(height: 8),
+            OutlinedButton.icon(
+              onPressed: (_cancelToken?.isCancelled ?? true)
+                  ? null
+                  : () {
+                      _cancelToken?.cancel();
+                      setState(() {});
+                    },
+              icon: Icon(
+                (_cancelToken?.isCancelled ?? false)
+                    ? Icons.hourglass_empty
+                    : Icons.stop,
+                size: 18,
+              ),
+              label: Text(
+                (_cancelToken?.isCancelled ?? false)
+                    ? 'Cancelling…'
+                    : 'Cancel',
+              ),
+            ),
+          ],
           const SizedBox(height: 16),
           ValueListenableBuilder(
             valueListenable: _status,

@@ -7,6 +7,7 @@ import 'package:path/path.dart' as p;
 import 'package:pool/pool.dart';
 import 'package:flutter/foundation.dart';
 
+import 'cancellation.dart';
 import 'dropbox_client.dart';
 import 'models.dart';
 import 'store.dart';
@@ -89,6 +90,7 @@ class DeltaSyncer {
   final Map<String, SyncState> state;
   final Set<String>? onlyGameIds;
   final Set<String>? exportSha1s;
+  final CancellationToken? cancel;
 
   /// ".dsv" for DraStic, ".sav" for melonDS.
   final String saveExtension;
@@ -104,6 +106,7 @@ class DeltaSyncer {
     required this.state,
     this.onlyGameIds,
     this.exportSha1s,
+    this.cancel,
     required this.saveExtension,
   });
 
@@ -111,6 +114,7 @@ class DeltaSyncer {
   // Sync
   // ---------------------------------------------------------------------------
   Future<DeltaResult> sync() async {
+    cancel?.throwIfCancelled();
     final records = await _remoteRecords();
     final games = <String, _RemoteRecord>{};
     final gameSaves = <String, _RemoteRecord>{};
@@ -236,6 +240,7 @@ class DeltaSyncer {
     }
 
     for (final gameId in gameIds) {
+      cancel?.throwIfCancelled();
       if (onlyGameIds != null && !onlyGameIds!.contains(gameId)) continue;
       final game = games[gameId]!;
       final localRom = localRomByGame[gameId];
@@ -322,6 +327,7 @@ class DeltaSyncer {
   // Browse (both sides, no transfer)
   // ---------------------------------------------------------------------------
   Future<GameBrowserInfo> browse() async {
+    cancel?.throwIfCancelled();
     final records = await _remoteRecords();
 
     final remoteGames = <RemoteGame>[];
@@ -387,6 +393,7 @@ class DeltaSyncer {
     required String gameName,
     required String localName,
   }) async {
+    cancel?.throwIfCancelled();
     final result = DeltaResult();
     final fileId =
         recordType == gameRecordType ? gameRomFileId : gameSaveFileId;
@@ -683,6 +690,8 @@ class DeltaSyncer {
 
     final files = await client.listWithProperties(dropboxRoot, templateId);
 
+    cancel?.throwIfCancelled();
+
     // Phase 1: cheap local filtering.
     final candidates = <_RecordCandidate>[];
     for (final file in files) {
@@ -719,6 +728,7 @@ class DeltaSyncer {
   }
 
   Future<_RemoteRecord?> _fetchRecord(_RecordCandidate c) async {
+    cancel?.throwIfCancelled();
     try {
       final stream =
           await client.downloadStream(c.file.pathDisplay, rev: c.file.rev);
