@@ -523,8 +523,9 @@ class DeltaSyncer {
         clientTime: local.modTime ?? DateTime.now(),
         propertyGroups: [
           PropertyGroup(templateId: templateId, fields: [
-            const PropertyField(
-                name: _metadataRelationship, value: gameRomFileId),
+            PropertyField(
+                name: _metadataRelationship,
+                value: fileId), // ← fileId, not gameRomFileId
             PropertyField(name: _metadataSHA1, value: localHash),
           ]),
         ],
@@ -538,8 +539,8 @@ class DeltaSyncer {
 
     if (recordType == gameSaveRecordType) {
       record.data.setStringField('sha1', actual);
-      record.data
-          .setDateField('modifiedDate', appleReferenceTime(DateTime.now()));
+      final saveTime = local.modTime ?? DateTime.now();
+      record.data.setDateField('modifiedDate', appleReferenceTime(saveTime));
     }
 
     record.data.setFile(FileReference(
@@ -790,6 +791,13 @@ class DeltaSyncer {
       metadata['gameID'] =
           record.gameId.isNotEmpty ? record.gameId : record.data.identifier;
       metadata['gameName'] = localized;
+    }
+
+    if (record.metadata[_metadataLocked] != 'true' &&
+        (record.file?.rev.isNotEmpty ?? false)) {
+      metadata[_metadataPreviousVersion] = record.file!.rev;
+      final prevTime = record.file!.clientTime ?? DateTime.now();
+      metadata[_metadataPreviousDate] = appleReferenceTime(prevTime).toString();
     }
 
     String remotePath;

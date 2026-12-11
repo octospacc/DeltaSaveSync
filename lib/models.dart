@@ -169,8 +169,10 @@ class LocalRecord {
 }
 
 /// Apple reference date: seconds since 2001-01-01T00:00:00Z.
-num appleReferenceTime(DateTime t) =>
-    t.toUtc().difference(DateTime.utc(2001)).inMilliseconds / 1000.0;
+num appleReferenceTime(DateTime t) {
+  final dur = t.toUtc().difference(DateTime.utc(2001));
+  return dur.inMicroseconds / 1e6;
+}
 
 DateTime fromAppleReferenceTime(num seconds) =>
     DateTime.utc(2001).add(Duration(milliseconds: (seconds * 1000).round()));

@@ -6,6 +6,7 @@ import 'package:flutter/foundation.dart';
 import 'package:path/path.dart' as p;
 import 'package:saf/saf.dart';
 
+import 'dsv.dart';
 import 'saf_holder.dart';
 
 class Entry {
@@ -108,9 +109,13 @@ class IoStore extends Store {
         continue;
       }
       final stat = await e.stat();
-      final hash = await sha1OfStream(e.openRead());
+      List<int> bytes = await e.readAsBytes(); // ← was: var bytes = …
+      if (rel.toLowerCase().endsWith('.dsv')) {
+        bytes = normalizeDSV(bytes); // now List<int> = List<int>
+      }
+      final hash = sha1.convert(bytes).toString();
       result.add(Entry(
-          path: rel, hash: hash, size: stat.size, modTime: stat.modified));
+          path: rel, hash: hash, size: bytes.length, modTime: stat.modified));
     }
     return result;
   }
@@ -119,6 +124,10 @@ class IoStore extends Store {
   Future<Stream<List<int>>> open(String name) async {
     final file = File(p.join(root.path, name));
     if (!await file.exists()) throw FileSystemException('not found', file.path);
+    if (name.toLowerCase().endsWith('.dsv')) {
+      final bytes = normalizeDSV(await file.readAsBytes());
+      return Stream.value(bytes);
+    }
     return file.openRead();
   }
 
@@ -187,11 +196,13 @@ class SafStore extends Store {
         }
         final file = walkEntry.file;
         try {
-          final stream = await _saf.readFileStream(file.uri);
-          final hash = await sha1OfStream(stream);
-          result.add(Entry(path: rel, hash: hash, size: file.length ?? 0));
+          var bytes = await _collectBytes(await _saf.readFileStream(file.uri));
+          if (rel.toLowerCase().endsWith('.dsv')) {
+            bytes = normalizeDSV(bytes);
+          }
+          final hash = sha1.convert(bytes).toString();
+          result.add(Entry(path: rel, hash: hash, size: bytes.length));
         } catch (e) {
-          // A single locked/unreadable file must not abort the whole walk.
           skipped.add('$rel: $e');
         }
       }
@@ -212,6 +223,11 @@ class SafStore extends Store {
   Future<Stream<List<int>>> open(String name) async {
     final uri = await _findUri(name);
     if (uri == null) throw StateError('SAF file not found: $name');
+    if (name.toLowerCase().endsWith('.dsv')) {
+      final bytes =
+          normalizeDSV(await _collectBytes(await _saf.readFileStream(uri)));
+      return Stream.value(bytes);
+    }
     return _saf.readFileStream(uri);
   }
 
@@ -243,8 +259,7 @@ class SafStore extends Store {
       parentUri = rootUri;
     } else {
       if (_isFlatProvider) {
-        throw StateError(
-            'SafStore.write: refusing to create subdirectory '
+        throw StateError('SafStore.write: refusing to create subdirectory '
             '"${parts.join("/")}" inside ${_providerLabel(rootUri)}. '
             'Use flat paths for this provider.');
       }
@@ -342,5 +357,13 @@ class SafStore extends Store {
     } catch (_) {
       return uri;
     }
+  }
+
+  static Future<List<int>> _collectBytes(Stream<List<int>> s) async {
+    final b = BytesBuilder(copy: false);
+    await for (final chunk in s) {
+      b.add(chunk);
+    }
+    return b.takeBytes();
   }
 }
