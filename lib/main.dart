@@ -20,8 +20,8 @@ const _dropboxAppKey = String.fromEnvironment(
   'DROPBOX_APP_KEY',
   defaultValue: 'YOUR_APP_KEY',
 );
-const _dropboxRedirect = 'savesync://callback';
-const _dropboxCallbackScheme = 'savesync';
+const _dropboxRedirect = 'org.eu.octt.deltasavesync://callback';
+const _dropboxCallbackScheme = 'org.eu.octt.deltasavesync';
 
 void main() => runApp(const SaveSyncApp());
 
