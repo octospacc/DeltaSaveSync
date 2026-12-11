@@ -239,10 +239,9 @@ class DeltaSyncer {
       if (onlyGameIds != null && !onlyGameIds!.contains(gameId)) continue;
       final game = games[gameId]!;
       final localRom = localRomByGame[gameId];
-      var romLocalName = localRom?.path;
-      if (romLocalName == null) {
-        romLocalName = _desiredRomFilename(game, usedDest);
-      }
+      final String romLocalName = localRom?.path ??
+          desiredRomFilename(
+              game.data.identifier, game.data.gameName(), usedDest);
       final remoteRom = game.data.file(gameRomFileId);
 
       if (localRom != null || remoteRom != null) {
@@ -887,20 +886,29 @@ class DeltaSyncer {
     return null;
   }
 
-  static String _desiredRomFilename(_RemoteRecord game, Set<String> used) {
-    var base = p.basename(game.data.stringField('filename'));
-    if (base.isEmpty || base == '.nds') {
-      final name = game.data.gameName();
-      base = name.isEmpty ? '${game.data.identifier}.nds' : '$name.nds';
-    }
-    if (!used.contains(base.toLowerCase())) return base;
-    final stem = p.basenameWithoutExtension(base);
-    final ext = p.extension(base);
-    for (var i = 2;; i++) {
-      final candidate = '$stem ($i)$ext';
-      if (!used.contains(candidate.toLowerCase())) return candidate;
+  /// Builds `<sanitized-name>.<sha1>.nds`, matching Delta’s convention and the
+  /// `<name>.<id>.nds` pattern the user asked for.
+  static String desiredRomFilename(
+      String identifier, String name, Set<String> used) {
+    final safe = _sanitizeName(name.trim().isEmpty ? 'Game' : name.trim());
+    var candidate = '$safe.$identifier.nds';
+    if (!used.contains(candidate.toLowerCase())) return candidate;
+
+    for (var i = 2; ; i++) {
+      final alt = '$safe ($i).$identifier.nds';
+      if (!used.contains(alt.toLowerCase())) return alt;
     }
   }
+
+  /// Filesystem-safe: keep alphanumerics, spaces, dashes, underscores.
+  static String _sanitizeName(String name) {
+    final cleaned = name.replaceAll(RegExp(r'[^A-Za-z0-9 _\-]'), '_').trim();
+    return cleaned.isEmpty ? 'Game' : cleaned;
+  }
+
+  /// Exposed for unit tests.
+  static bool isSha1(String v) =>
+      v.length == 40 && RegExp(r'^[0-9a-fA-F]{40}$').hasMatch(v);
 
   // ---------------------------------------------------------------------------
   // Delta path conventions

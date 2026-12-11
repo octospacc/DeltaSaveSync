@@ -12,12 +12,19 @@ dependencies:
   http: ^1.2.0
   crypto: ^3.0.3
   path: ^1.9.0
-  file_picker: ^13.6.0
-  saf: ^2.0.0
+  pool: ^1.5.2
+  file_picker: ^13.6.1
+  saf: ^2.1.2
   shared_preferences: ^2.2.0
   cross_file: ^0.3.4
   url_launcher: ^6.3.0
-  pool: ^1.5.2
+  flutter_web_auth_2: ^6.1.0
+  flutter_secure_storage: ^11.2.0
+
+dev_dependencies:
+  flutter_test:
+    sdk: flutter
+  http: ^1.2.0
 
 flutter:
   uses-material-design: true
